@@ -1,0 +1,252 @@
+using System.Text.Json;
+record Notice(long At, int Profile, string Text);
+class Options
+{
+    public long Since { get; set; } = Engine.Now + 1;
+    public bool Paused
+    {
+        get; set;
+    }
+    public HashSet<int> Disabled { get; set; } = [];
+    public Dictionary<string, long> Handled { get; set; } = [];
+    public List<Notice> History { get; set; } = [];
+}
+record View(int Id, string Status, string Quota, int Pending, string Checked);
+class Engine
+{
+    public static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    public static string Stamp(long epoch) => DateTimeOffset.FromUnixTimeSeconds(epoch).ToLocalTime().ToString("dd.MM HH:mm");
+    readonly string path;
+    public readonly Options Data;
+    public readonly object Sync = new();
+    public readonly Dictionary<int, View> Views = [];
+    readonly Dictionary<string, long> retry = [];
+    readonly Dictionary<string, string> quotas = [];
+    readonly Dictionary<string, long> quotaTimes = [];
+    readonly Func<Profile, Task<Quota>> read;
+    readonly Func<Profile, Failure, Task<bool>> send;
+    public Action<int, string>? Notify = null;
+    public volatile bool Exit = false;
+    public Engine(string folder, Func<Profile, Task<Quota>>? probe = null, Func<Profile, Failure, Task<bool>>? deliver = null)
+    {
+        Directory.CreateDirectory(folder);
+        path = Path.Combine(folder, "status.json");
+        read = probe ?? Codex.Read;
+        send = deliver ?? Codex.Queue;
+        Data = File.Exists(path) ? JsonSerializer.Deserialize<Options>(File.ReadAllText(path)) ?? throw new InvalidDataException() : new();
+        if (Data.Since <= 0)
+            throw new InvalidDataException();
+        Save();
+    }
+    void Save()
+    {
+        File.WriteAllText(path + ".new", JsonSerializer.Serialize(Data, new JsonSerializerOptions { WriteIndented = true }));
+        File.Move(path + ".new", path, true);
+    }
+    void Record(int id, string text)
+    {
+        Data.History.Insert(0, new(Now, id, text));
+        if (Data.History.Count > 150)
+            Data.History.RemoveRange(150, Data.History.Count - 150);
+        Save();
+    }
+    public void Toggle(int id)
+    {
+        lock (Sync)
+        {
+            if (id == 0)
+                Data.Paused = !Data.Paused;
+            else if (!Data.Disabled.Remove(id))
+                Data.Disabled.Add(id);
+            Record(id, Off(id) ? "Наблюдение приостановлено" : "Наблюдение включено");
+        }
+    }
+    public bool Off(int id) => Exit || Data.Paused || Data.Disabled.Contains(id);
+    public void Error(int id, string text)
+    {
+        lock (Sync)
+        {
+            if (Views.GetValueOrDefault(id)?.Status != text)
+                Record(id, text);
+            Views[id] = new(id, text, "—", 0, DateTime.Now.ToString("HH:mm:ss"));
+        }
+    }
+    public void Skip(int id)
+    {
+        var p = Profile.All().Single(x => x.Id == id);
+        lock (Sync)
+        {
+            foreach (var f in p.Failures(Data.Since))
+                Data.Handled[Key(p, f)] = Now;
+            Record(id, "Отменены текущие ожидания");
+        }
+    }
+    static string Key(Profile p, Failure f) => p.Key + "/" + f.Thread + "/" + f.Turn;
+    public async Task Poll(Profile p, bool verify = false)
+    {
+        var id = p.Id;
+        var home = p.Key;
+        long now = Now;
+        var since = Math.Max(Data.Since, now - 8 * 86400);
+        void Show(string text, int pending = 0)
+        {
+            lock (Sync)
+                Views[id] = new(id, text, quotas.GetValueOrDefault(home, "—"), pending, DateTime.Now.ToString("HH:mm:ss"));
+        }
+        List<Failure> items;
+        lock (Sync)
+        {
+            if (Off(id))
+            {
+                Show("Пауза");
+                return;
+            }
+        }
+        var latest = p.Failures(since);
+        lock (Sync)
+            items = latest.Where(f => !Data.Handled.ContainsKey(Key(p, f))).ToList();
+        var count = items.Count;
+        if (count == 0 && !verify)
+        {
+            retry.Remove(home);
+            Show("Наблюдение");
+            return;
+        }
+        var due = retry.GetValueOrDefault(home);
+        if (count > 0 && now < due && !verify)
+        {
+            string? previous;
+            lock (Sync)
+                previous = Views.GetValueOrDefault(id)?.Status;
+            Show(previous != null && (previous.StartsWith("Откройте") || previous.StartsWith("Очередь")) ? previous : "Проверка " + Stamp(due), count);
+            return;
+        }
+        if (count > 0 && items.All(f => now - f.At < 60) && !verify)
+        {
+            Show("Лимит · ожидание", count);
+            return;
+        }
+        if (!verify && count > 0 && !items.Any(f => !p.Busy(f.Thread) && p.Loaded(f.Thread)))
+        {
+            retry[home] = Now + 120;
+            Show(p.Busy(items[0].Thread) ? "Очередь или цель в чате" : "Откройте чат " + items[0].Thread[..8], count);
+            return;
+        }
+        Quota q;
+        try
+        {
+            q = await read(p);
+            quotas[home] = q.Summary + "  ·  " + DateTime.Now.ToString("HH:mm");
+            quotaTimes[home] = Now;
+        }
+        catch
+        {
+            retry[home] = Now + 300;
+            quotas[home] = "Нет ответа";
+            Show("Квота не подтверждена", count);
+            return;
+        }
+        if (!q.Allowed)
+            retry[home] = Math.Min(q.Next, Now + 21600);
+        else
+            retry.Remove(home);
+        if (count == 0)
+        {
+            Show("Наблюдение");
+            return;
+        }
+        if (!q.Allowed)
+        {
+            Show("Проверка " + Stamp(retry[home]), count);
+            return;
+        }
+        var status = "Наблюдение";
+        var keep = count;
+        foreach (var f in items)
+        {
+            if (Now - f.At < 60)
+            {
+                status = "Лимит · ожидание";
+                continue;
+            }
+            var key = Key(p, f);
+            lock (Sync)
+            {
+                if (Off(id))
+                    return;
+                if (Data.Handled.ContainsKey(key))
+                {
+                    keep--;
+                    continue;
+                }
+                if (q.Owner != f.Owner)
+                {
+                    Data.Handled[key] = Now;
+                    Record(id, "Пропуск · другой аккаунт · " + f.Thread[..8]);
+                    keep--;
+                    continue;
+                }
+                if (Data.Handled.Count(x => x.Key.StartsWith(home + "/" + f.Thread + "/") && x.Value > Now - 86400) >= 3)
+                {
+                    Data.Handled[key] = Now;
+                    Record(id, "Пропуск · три попытки за сутки · " + f.Thread[..8]);
+                    keep--;
+                    continue;
+                }
+            }
+            if (p.Busy(f.Thread))
+            {
+                status = "Очередь или цель в чате";
+                continue;
+            }
+            if (!p.Loaded(f.Thread))
+            {
+                status = "Откройте чат " + f.Thread[..8];
+                continue;
+            }
+            if (Now - quotaTimes[home] > 120)
+            {
+                status = "Повторная проверка";
+                break;
+            }
+            if (!p.Failures(since).Contains(f) || p.Busy(f.Thread))
+            {
+                keep--;
+                continue;
+            }
+            Task<bool>? delivery = null;
+            try
+            {
+                lock (Sync)
+                {
+                    if (Off(id))
+                        return;
+                    if (Data.Handled.ContainsKey(key))
+                    {
+                        keep--;
+                        continue;
+                    }
+                    Data.Handled[key] = Now;
+                    // Commit before dispatch. Never replay after an uncertain CLI exit or process crash.
+                    Record(id, "Попытка · " + f.Thread[..8]);
+                    delivery = send(p, f);
+                }
+                if (!await delivery)
+                    throw new IOException();
+                lock (Sync)
+                    Record(id, "Codex принял сообщение · " + f.Thread[..8]);
+                Notify?.Invoke(id, "Продолжение в очереди Codex · " + f.Thread[..8]);
+            }
+            catch
+            {
+                lock (Sync)
+                    Record(id, "Доставка не подтверждена · " + f.Thread[..8] + " · без повтора");
+                Notify?.Invoke(id, "Проверьте чат " + f.Thread[..8] + ". Доставка не подтверждена.");
+            }
+            keep--;
+        }
+        if (keep > 0)
+            retry[home] = Now + 120;
+        Show(status, keep);
+    }
+}
