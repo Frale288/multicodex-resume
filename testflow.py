@@ -8,6 +8,14 @@ class Provider(http.server.BaseHTTPRequestHandler):
  def do_POST(self):
   data=self.rfile.read(int(self.headers.get("Content-Length","0")))
   print("mock request",self.path,len(data),'is_resume',b'MCR-' in data,flush=True)
+  if getattr(server,"limited",False):
+   self.send_response(429);self.send_header("Content-Type","application/json");self.end_headers()
+   self.wfile.write(json.dumps(dict(error=dict(type="usage_limit_reached",message="Mock limit",plan_type="plus",resets_at=int(time.time())+10,resets_in_seconds=10))).encode())
+   return
+  if getattr(server,"one_turn",False):
+   # Bound the test. The next autonomous turn hits a second simulated limit.
+   server.limited=True
+   server.one_turn=False
   self.send_response(200);self.send_header("Content-Type","text/event-stream");self.end_headers()
   def emit(t,**d):self.wfile.write(('event: '+t+'\ndata: '+json.dumps(dict(type=t,**d))+'\n\n').encode())
   rid='resp_'+uuid.uuid4().hex
@@ -59,17 +67,38 @@ try:
  done()
  time.sleep(1)
  print('locks',[f.name for f in (h/'thread-writer-locks').glob('*')],flush=True)
+ goal_mode="--goal" in sys.argv
+ if goal_mode:
+  server.limited=True
+  call(4,"thread/goal/set",dict(threadId=tid,objective="Local test only. Reply OK without tools.",origin="user",status="active",tokenBudget=100000))
+  limited=wait(lambda m:m.get("method")=="turn/completed")["params"]["turn"]
+  assert limited["status"]=="failed" and limited["error"]["codexErrorInfo"]=="usageLimitExceeded",limited
+  time.sleep(1)
+  initial=call(5,"thread/goal/get",dict(threadId=tid))["goal"]
+  assert initial["status"]=="usageLimited"
+  server.limited=False
+  server.one_turn=True
+  print("PASS real Codex goal stopped by simulated HTTP 429")
  if len(sys.argv)>1:
   (h/'.isolated-test').touch()
-  subprocess.run([str(pathlib.Path(sys.argv[1]).resolve()),'--trial',str(h),tid],cwd=root,env=env,timeout=60,check=True)
+  subprocess.run([str(pathlib.Path(sys.argv[1]).resolve()),'--goal' if goal_mode else '--trial',str(h),tid],cwd=root,env=env,timeout=60,check=True)
  else:
   sub=subprocess.run([exe,'queue','--thread',tid,'--message','MCR-test'],cwd=root,env=env,timeout=15,capture_output=True)
   print(sub.returncode,sub.stdout[:200],sub.stderr[:200],flush=True)
  done()
+ if goal_mode:
+  # Verify automatic follow-up, not just a status change or the queued prompt.
+  followup=wait(lambda m:m.get('method')=='turn/completed')['params']
+  assert followup['threadId']==tid and followup['turn']['error']['codexErrorInfo']=='usageLimitExceeded'
+  final=call(6,"thread/goal/get",dict(threadId=tid))["goal"]
+  for k in ("status","tokenBudget","createdAt","objective","threadId"):
+   assert final[k]==initial[k],k
+  print("PASS autonomous follow-up, original objective and budget retained")
  time.sleep(1)
  with sqlite3.connect(h/'thread_history_1.sqlite') as db:
   states=db.execute('select status from thread_turns where thread_id=? order by rollout_ordinal',(tid,)).fetchall()
  expected=[('failed',),('completed',)] if len(sys.argv)>1 else [('completed',),('completed',)]
+ if goal_mode:expected=[('completed',),('failed',),('completed',),('failed',)]
  if states!=expected: raise RuntimeError(f'Unexpected test history: {states}')
  print('PASS same-thread delivery',states,flush=True)
 finally:

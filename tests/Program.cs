@@ -17,7 +17,7 @@ if (args is ["--profiles"])
     }
     return;
 }
-if (args is not ["--trial", _, _])
+if (args is not ["--trial" or "--goal", _, _])
     throw new ArgumentException("Use testflow.py for an isolated test or --profiles for a read-only profile check.");
 var home = Path.GetFullPath(args[1]);
 var tid = Guid.Parse(args[2]).ToString();
@@ -48,6 +48,57 @@ int attempts = 0;
 Engine Make() => new Engine(dir, _ => Task.FromResult(quota), (pr, f) => { attempts++; return Codex.Queue(pr, f); });
 var e = Make();
 Sql("state_5", $"UPDATE threads SET originator='Codex Desktop',thread_source='user',model_provider='openai',creator_account_id='tester' WHERE id='{tid}'");
+if (args[0] == "--goal")
+{
+    var goal = p.GetGoal(tid)!;
+    Check(goal.Status == "usage_limited", "Codex recorded a real quota-limited goal");
+    var failure = p.Failures(0).Single();
+    var start = failure.At - 1;
+    e.Data.Since = start;
+    await e.Poll(p, true);
+    Check(e.Data.GoalsSince == null && attempts == 0 && e.Views[p.Id].Pending == 0, "goal checkbox defaults off");
+    e.SetGoals(true);
+    e = Make();
+    Check(e.Data.GoalsSince != null && !failure.Eligible(e.Data.GoalsSince), "persisted opt-in excludes old goals");
+    e.SetGoals(false);
+    Check(Make().Data.GoalsSince == null, "opt-out survives restart");
+    foreach (var status in new[] { "paused", "active", "blocked", "complete", "budget_limited" })
+        Check(!(failure with
+        {
+            Goal = goal with
+            {
+                Status = status
+            }
+        }).Eligible(start), "ignore goal status " + status);
+    Check(!(goal with
+    {
+        Used = 100000
+    }).Eligible(failure.At), "exhausted goal budget");
+    var changed = new Engine(dir + "-changed", _ => Task.FromResult(allowed), (_, _) => throw new Exception()) { MinimumAge = 0 };
+    changed.Data.Since = start;
+    changed.Data.GoalsSince = start;
+    changed.Data.GoalStops[p.Key + "/" + tid + "/" + failure.Turn] = "previous-goal/0";
+    await changed.Poll(p);
+    Check(changed.Views[p.Id].Pending == 0 && p.GetGoal(tid) == goal, "changed goal never activated");
+    // Set the clock boundary to before the synthetic HTTP failure, without changing Codex data.
+    e = new Engine(dir, _ => Task.FromResult(quota), (pr, f) => { attempts++; return Codex.Queue(pr, f); }) { MinimumAge = 0 };
+    e.Data.GoalsSince = start;
+    e.Toggle(p.Id);
+    await e.Poll(p, true);
+    Check(attempts == 0 && e.Views[p.Id].Status == "Пауза", "disabled profile");
+    e.Toggle(p.Id);
+    await e.Poll(p);
+    Check(attempts == 0 && e.Views[p.Id].Pending == 1 && p.GetGoal(tid) == goal, "goal waits for quota");
+    quota = allowed;
+    await e.Poll(p);
+    Check(attempts == 0 && p.GetGoal(tid) == goal, "no premature goal activation");
+    await Task.Delay(TimeSpan.FromSeconds(Math.Max(1, deadline - Engine.Now + 1)));
+    await e.Poll(p);
+    Console.WriteLine(e.Data.History.First().Text);
+    Check(attempts == 1 && p.GetGoal(tid)?.Id == goal.Id && p.Advanced(failure), "one goal wake-up and confirmed new turn");
+    Check(Make().Data.Handled.Count == 1, "persisted goal dispatch");
+    return;
+}
 var epoch = Engine.Now - 100;
 Sql("thread_history_1", $@"UPDATE thread_turns SET status='failed',completed_at={epoch},error_json='{{""codexErrorInfo"":""usageLimitExceeded""}}' WHERE thread_id='{tid}'");
 await e.Poll(p);
@@ -70,7 +121,7 @@ Sql("thread_history_1", $"INSERT INTO thread_turns(thread_id,turn_id,rollout_ord
 Check(p.Failures(epoch - 1).Count == 0, "new user turn supersedes failure");
 Sql("thread_history_1", "DELETE FROM thread_turns WHERE turn_id='manual'");
 Sql("queue_1", $"INSERT INTO queued_items VALUES ('manual','{tid}','{{}}',0,1,1)");
-Check(p.Busy(tid), "pending user message blocks delivery");
+Check(p.Queued(tid), "pending user message blocks delivery");
 Sql("queue_1", "DELETE FROM queued_items WHERE id='manual'");
 var alt = new Engine(dir + "-alt", _ => Task.FromResult(allowed with { Owner = "other" }), (_, _) => throw new Exception());
 alt.Data.Since = epoch - 1;

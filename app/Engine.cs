@@ -2,6 +2,12 @@ using System.Text.Json;
 record Notice(long At, int Profile, string Text);
 class Options
 {
+    // Keep a stopped goal tied to the original failure even if someone clears the goal while waiting.
+    public Dictionary<string, string> GoalStops { get; set; } = [];
+    public long? GoalsSince
+    {
+        get; set;
+    }
     public long Since { get; set; } = Engine.Now + 1;
     public bool Paused
     {
@@ -50,6 +56,16 @@ class Engine
             Data.History.RemoveRange(150, Data.History.Count - 150);
         Save();
     }
+    public void SetGoals(bool enabled)
+    {
+        lock (Sync)
+        {
+            if (enabled == Data.GoalsSince.HasValue)
+                return;
+            Data.GoalsSince = enabled ? Now + 1 : null;
+            Record(0, enabled ? "Автовозобновление /goal включено" : "Автовозобновление /goal выключено");
+        }
+    }
     public void Toggle(int id)
     {
         lock (Sync)
@@ -82,6 +98,42 @@ class Engine
         }
     }
     static string Key(Profile p, Failure f) => p.Key + "/" + f.Thread + "/" + f.Turn;
+    // In the integration test only, use a short wait instead of consuming real quota.
+    internal int MinimumAge { get; init; } = 60;
+    async Task<string> ResumeGoal(Profile p, Failure f)
+    {
+        bool Enabled()
+        {
+            lock (Sync)
+                return !Off(p.Id) && f.Eligible(Data.GoalsSince);
+        }
+        if (!await Codex.Activate(p, f, Enabled))
+            return "Активация /goal не подтверждена";
+        // A loaded Codex client may pick up the activation itself. Never send a second prompt in that case.
+        for (int i = 0; i < 8; i++)
+        {
+            if (p.Advanced(f))
+                return "/goal · новый ход начат";
+            await Task.Delay(250);
+        }
+        var active = p.GetGoal(f.Thread);
+        if (active == null || active.Id != f.Goal!.Id || active.Created != f.Goal.Created || active.Status != "active"
+            || active.Budget != f.Goal.Budget || active.Used != f.Goal.Used || !p.Loaded(f.Thread)
+            || p.Queued(f.Thread) || !p.Failures(f.At).Contains(f with
+            {
+                Goal = active
+            }) || !Enabled())
+            return p.Advanced(f) ? "/goal · новый ход начат" : "/goal · состояние изменилось, без сообщения";
+        if (!await send(p, f))
+            return "/goal · доставка не подтверждена";
+        for (int i = 0; i < 30 && !Exit; i++)
+        {
+            await Task.Delay(500);
+            if (p.Advanced(f))
+                return "/goal · новый ход начат";
+        }
+        return "/goal · в очереди, начало хода не подтверждено";
+    }
     public async Task Poll(Profile p, bool verify = false)
     {
         var id = p.Id;
@@ -104,7 +156,35 @@ class Engine
         }
         var latest = p.Failures(since);
         lock (Sync)
-            items = latest.Where(f => !Data.Handled.ContainsKey(Key(p, f))).ToList();
+        {
+            items = [];
+            bool changed = false;
+            foreach (var f in latest)
+            {
+                var key = Key(p, f);
+                if (Data.Handled.ContainsKey(key))
+                    continue;
+                if (Data.GoalStops.TryGetValue(key, out var expected))
+                {
+                    // A replacement, removal, manual stop or edit permanently closes this attempt.
+                    if (f.Goal == null || !f.IsGoal || expected != f.Goal.Id + "/" + f.Goal.Updated)
+                    {
+                        Data.Handled[key] = 0;
+                        changed = true;
+                        continue;
+                    }
+                }
+                else if (f.Goal != null && (f.Goal.Status != "complete" || f.Goal.Updated / 1000 >= f.At))
+                {
+                    Data.GoalStops[key] = f.Goal.Id + "/" + f.Goal.Updated;
+                    changed = true;
+                }
+                if (f.Eligible(Data.GoalsSince))
+                    items.Add(f);
+            }
+            if (changed)
+                Save();
+        }
         var count = items.Count;
         if (count == 0 && !verify)
         {
@@ -118,18 +198,18 @@ class Engine
             string? previous;
             lock (Sync)
                 previous = Views.GetValueOrDefault(id)?.Status;
-            Show(previous != null && (previous.StartsWith("Откройте") || previous.StartsWith("Очередь")) ? previous : "Проверка " + Stamp(due), count);
+            Show(previous != null && (previous.StartsWith("Откройте") || previous.StartsWith("В очереди")) ? previous : "Проверка " + Stamp(due), count);
             return;
         }
-        if (count > 0 && items.All(f => now - f.At < 60) && !verify)
+        if (count > 0 && items.All(f => now - f.At < MinimumAge) && !verify)
         {
             Show("Лимит · ожидание", count);
             return;
         }
-        if (!verify && count > 0 && !items.Any(f => !p.Busy(f.Thread) && p.Loaded(f.Thread)))
+        if (!verify && count > 0 && !items.Any(f => !p.Queued(f.Thread) && p.Loaded(f.Thread)))
         {
             retry[home] = Now + 120;
-            Show(p.Busy(items[0].Thread) ? "Очередь или цель в чате" : "Откройте чат " + items[0].Thread[..8], count);
+            Show(p.Queued(items[0].Thread) ? "В очереди есть сообщение" : "Откройте чат " + items[0].Thread[..8], count);
             return;
         }
         Quota q;
@@ -164,7 +244,7 @@ class Engine
         var keep = count;
         foreach (var f in items)
         {
-            if (Now - f.At < 60)
+            if (Now - f.At < MinimumAge)
             {
                 status = "Лимит · ожидание";
                 continue;
@@ -194,9 +274,9 @@ class Engine
                     continue;
                 }
             }
-            if (p.Busy(f.Thread))
+            if (p.Queued(f.Thread))
             {
-                status = "Очередь или цель в чате";
+                status = "В очереди есть сообщение";
                 continue;
             }
             if (!p.Loaded(f.Thread))
@@ -209,7 +289,7 @@ class Engine
                 status = "Повторная проверка";
                 break;
             }
-            if (!p.Failures(since).Contains(f) || p.Busy(f.Thread))
+            if (!p.Failures(since).Contains(f) || p.Queued(f.Thread))
             {
                 keep--;
                 continue;
@@ -226,12 +306,27 @@ class Engine
                         keep--;
                         continue;
                     }
+                    if (!f.Eligible(Data.GoalsSince))
+                    {
+                        keep--;
+                        continue;
+                    }
                     Data.Handled[key] = Now;
                     // Commit before dispatch. Never replay after an uncertain CLI exit or process crash.
-                    Record(id, "Попытка · " + f.Thread[..8]);
-                    delivery = send(p, f);
+                    Record(id, (f.IsGoal ? "Попытка /goal · " : "Попытка · ") + f.Thread[..8]);
+                    if (!f.IsGoal)
+                        delivery = send(p, f);
                 }
-                if (!await delivery)
+                if (f.IsGoal)
+                {
+                    var result = await ResumeGoal(p, f) + " · " + f.Thread[..8];
+                    lock (Sync)
+                        Record(id, result);
+                    Notify?.Invoke(id, result);
+                    keep--;
+                    continue;
+                }
+                if (delivery == null || !await delivery)
                     throw new IOException();
                 lock (Sync)
                     Record(id, "Codex принял сообщение · " + f.Thread[..8]);

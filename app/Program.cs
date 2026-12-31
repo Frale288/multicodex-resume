@@ -66,7 +66,7 @@ class Dashboard : Form
         verify = check;
         engine = e;
         open = ev;
-        Text = "MultiCodex Resume";
+        Text = "MultiCodex Resume 1.1.0";
         Icon = MakeIcon();
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96, 96);
@@ -74,10 +74,10 @@ class Dashboard : Form
         Font = new Font("Segoe UI", 10);
         BackColor = Color.FromArgb(244, 247, 249);
         ForeColor = ink;
-        ClientSize = new(880, 636);
-        MinimumSize = new(826, 585);
-        var root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(24, 17, 24, 14), ColumnCount = 1, RowCount = 7 };
-        foreach (int n in new[] { 38, 34, -68, 50, 32, -32, 38 })
+        ClientSize = new(880, 672);
+        MinimumSize = new(826, 620);
+        var root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(24, 17, 24, 14), ColumnCount = 1, RowCount = 8 };
+        foreach (int n in new[] { 38, 34, -68, 50, 32, -32, 36, 38 })
             root.RowStyles.Add(new RowStyle(n < 0 ? SizeType.Percent : SizeType.Absolute, Math.Abs(n)));
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         Controls.Add(root);
@@ -161,6 +161,34 @@ class Dashboard : Form
         history.ForeColor = muted;
         history.Font = new Font("Segoe UI", 10);
         root.Controls.Add(history, 0, 5);
+        var goals = new CheckBox
+        {
+            Name = "ResumeGoals",
+            Text = "Возобновлять /goal после сброса лимита",
+            AutoSize = true,
+            Checked = engine.Data.GoalsSince.HasValue,
+            Margin = new Padding(3, 8, 10, 0)
+        };
+        var goalLine = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
+        goalLine.Controls.Add(goals);
+        goalLine.Controls.Add(new Label
+        {
+            Text = "Только новые остановки во всех профилях",
+            AutoSize = true,
+            ForeColor = muted,
+            Margin = new Padding(10, 9, 0, 0)
+        });
+        root.Controls.Add(goalLine, 0, 6);
+        goals.CheckedChanged += (_, _) =>
+        {
+            try
+            {
+                engine.SetGoals(goals.Checked);
+                wake.Set();
+                UpdateScreen();
+            }
+            catch { MessageBox.Show("Не удалось сохранить настройку /goal. Проверьте папку данных."); }
+        };
         var bottom = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Padding = new(0, 6, 0, 0) };
         startup.Text = "Запускать при входе в Windows";
         startup.AutoSize = true;
@@ -176,7 +204,7 @@ class Dashboard : Form
         };
         bottom.Controls.Add(startup);
         bottom.Controls.Add(new Label { Text = "Закрытие окна сворачивает программу в трей.", AutoSize = true, Margin = new(34, 4, 0, 0), ForeColor = muted });
-        root.Controls.Add(bottom, 0, 6);
+        root.Controls.Add(bottom, 0, 7);
         tray.Icon = Icon;
         tray.Text = Text;
         tray.Visible = true;
@@ -251,8 +279,8 @@ class Dashboard : Form
                 row.Tag = v.Id;
                 string[] values = ["№ " + v.Id, engine.Off(v.Id) ? "Пауза" : v.Status, v.Pending.ToString(), v.Quota, v.Checked];
                 for (int k = 0; k < values.Length; k++)
-                if (!Equals(row.Cells[k].Value, values[k]))
-                    row.Cells[k].Value = values[k];
+                    if (!Equals(row.Cells[k].Value, values[k]))
+                        row.Cells[k].Value = values[k];
                 row.Cells[1].Style.ForeColor = engine.Off(v.Id) ? muted : v.Status == "Наблюдение" ? teal : Color.DarkGoldenrod;
             }
             while (grid.Rows.Count > rows.Length)
@@ -304,6 +332,8 @@ class Dashboard : Form
                     File.WriteAllText(file + ".new", JsonSerializer.Serialize(new
                     {
                         lastCheck,
+                        version = Application.ProductVersion,
+                        goalsEnabled = engine.Data.GoalsSince.HasValue,
                         pause = engine.Data.Paused,
                         profiles = engine.Views.Values.ToArray()
                     }));

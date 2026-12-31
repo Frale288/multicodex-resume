@@ -54,7 +54,7 @@ record Profile(int Id, string Home)
             var t = r.GetString(0);
             var owner = Owner(t);
             if (!string.IsNullOrWhiteSpace(owner))
-                found.Add(new(t, r.GetString(1), r.GetInt64(2), owner));
+                found.Add(new(t, r.GetString(1), r.GetInt64(2), owner, GetGoal(t)));
         }
         return found;
     }
@@ -66,19 +66,42 @@ record Profile(int Id, string Home)
          AND model_provider='openai' AND attached_thread_parent_id IS NULL", thread);
         return cmd.ExecuteScalar() as string;
     }
-    public bool Busy(string thread)
+    public Goal? GetGoal(string thread)
     {
-        using var q = Open("queue_1");
-        using var qc = Query(q, "SELECT 1 FROM queued_items WHERE thread_id=$v LIMIT 1", thread);
-        if (qc.ExecuteScalar() != null)
-            return true;
-        using var g = Open("goals_1");
-        using var gc = Query(g, "SELECT 1 FROM thread_goals WHERE thread_id=$v AND status!='complete' LIMIT 1", thread);
-        return gc.ExecuteScalar() != null;
+        using var db = Open("goals_1");
+        using var cmd = Query(db, @"SELECT goal_id,status,created_at_ms,updated_at_ms,token_budget,tokens_used
+            FROM thread_goals WHERE thread_id=$v", thread);
+        using var r = cmd.ExecuteReader();
+        return !r.Read() ? null : new Goal(r.GetString(0), r.GetString(1), r.GetInt64(2), r.GetInt64(3),
+            r.IsDBNull(4) ? null : r.GetInt64(4), r.GetInt64(5));
+    }
+    public bool Queued(string thread)
+    {
+        using var db = Open("queue_1");
+        using var cmd = Query(db, "SELECT 1 FROM queued_items WHERE thread_id=$v LIMIT 1", thread);
+        return cmd.ExecuteScalar() != null;
+    }
+    public bool Advanced(Failure f)
+    {
+        using var db = Open("thread_history_1");
+        using var cmd = Query(db, @"SELECT 1 FROM thread_turns t JOIN thread_turns n ON n.thread_id=t.thread_id
+          WHERE t.thread_id=$v AND t.turn_id=$turn AND n.rollout_ordinal>t.rollout_ordinal LIMIT 1", f.Thread);
+        cmd.Parameters.AddWithValue("$turn", f.Turn);
+        return cmd.ExecuteScalar() != null;
     }
     public bool Loaded(string id) => Writer.Loaded(Path.Combine(Home, "thread-writer-locks", id + ".lock"));
 }
-record Failure(string Thread, string Turn, long At, string Owner);
+record Goal(string Id, string Status, long Created, long Updated, long? Budget, long Used)
+{
+    public bool Eligible(long at) => Status == "usage_limited" && !string.IsNullOrWhiteSpace(Id)
+        && Created / 1000 <= at && Math.Abs(Updated / 1000 - at) <= 120 && (Budget == null || Budget > Used);
+}
+record Failure(string Thread, string Turn, long At, string Owner, Goal? Goal)
+{
+    public bool IsGoal => Goal?.Status == "usage_limited";
+    public bool Eligible(long? enabledAt) => Goal == null || (Goal.Status == "complete" && Goal.Updated / 1000 < At)
+        || (enabledAt is long since && At >= since && Goal.Eligible(At));
+}
 record Quota(string Owner, bool Allowed, long Next, string Summary)
 {
     public static Quota Parse(JsonNode j, long now)
@@ -149,7 +172,41 @@ static class Codex
         }
         catch { try { proc.Kill(true); } catch { } }
     }
-    public static async Task<Quota> Read(Profile p)
+    public static Task<Quota> Read(Profile p) => Rpc(p, async call =>
+        Quota.Parse(await call("account/rateLimits/read", new
+        {
+            excludeResetCreditDetails = true
+        }), Engine.Now));
+
+    // The server owns the mutation. No objective or budget is supplied, so this never creates a goal.
+    public static Task<bool> Activate(Profile p, Failure f, Func<bool> stillAllowed)
+        => Rpc(p, async call =>
+    {
+        if (!f.IsGoal || f.Goal is not Goal expected || !expected.Eligible(f.At))
+            return false;
+        var before = (await call("thread/goal/get", new
+        {
+            threadId = f.Thread
+        }))["goal"];
+        if (before?["threadId"]?.ToString() != f.Thread || before["status"]?.ToString() != "usageLimited"
+            || before["createdAt"]?.GetValue<long>() != expected.Created / 1000
+            || before["tokenBudget"]?.GetValue<long>() != expected.Budget
+            || before["tokensUsed"]?.GetValue<long>() != expected.Used)
+            return false;
+        if (!p.Loaded(f.Thread) || p.Queued(f.Thread) || !p.Failures(f.At).Contains(f) || !stillAllowed())
+            return false;
+        var after = (await call("thread/goal/set", new
+        {
+            threadId = f.Thread,
+            status = "active",
+            origin = "automatic"
+        }))["goal"];
+        return after?["threadId"]?.ToString() == f.Thread && after["status"]?.ToString() == "active"
+            && after["createdAt"]?.GetValue<long>() == expected.Created / 1000
+            && after["tokenBudget"]?.GetValue<long>() == expected.Budget;
+    });
+
+    static async Task<T> Rpc<T>(Profile p, Func<Func<string, object, Task<JsonNode>>, Task<T>> action)
     {
         using var proc = Start(p, "app-server", "--stdio");
         using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -175,7 +232,7 @@ static class Codex
                     clientInfo = new
                     {
                         name = "multicodex_resume",
-                        version = "1.0"
+                        version = "1.1.0"
                     }
                 }
             });
@@ -186,22 +243,26 @@ static class Codex
             {
                 method = "initialized"
             });
-            await Send(new
+            int id = 1;
+            return await action(async (method, args) =>
             {
-                id = 2,
-                method = "account/rateLimits/read",
-                @params = new
+                ++id;
+                await Send(new
                 {
-                    excludeResetCreditDetails = true
-                }
+                    id,
+                    method,
+                    @params = args
+                });
+                return await Reply(id);
             });
-            return Quota.Parse(await Reply(2), Engine.Now);
         }
         finally { Stop(proc); }
     }
     public static async Task<bool> Queue(Profile p, Failure f)
     {
         var text = "Продолжи прерванную из-за лимита задачу с места остановки. Сначала проверь текущее состояние, не повторяй уже выполненные действия и соблюдай все предыдущие ограничения. Если задача уже завершена, ничего не меняй. [MCR-" + f.Turn[..8] + "]";
+        if (f.IsGoal)
+            text = "Продолжи текущую цель /goal после сброса лимита. Сверь состояние, не повторяй выполненное и соблюдай исходные ограничения. Если цель уже выполнена или остановлена, ничего не меняй. [MCR-" + f.Turn[..8] + "]";
         using var proc = Start(p, "queue", "--thread", f.Thread, "--message", text);
         using var timer = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         try
