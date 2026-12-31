@@ -4,7 +4,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
 
-record Profile(int Id, string Home)
+record Profile(int Id, string Home, string Provider = "openai")
 {
     public string Key => $"{Id}|{Home.ToUpperInvariant()}";
     public static string Local => Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -63,7 +63,8 @@ record Profile(int Id, string Home)
         using var c = Open("state_5");
         using var cmd = Query(c, @"SELECT creator_account_id FROM threads WHERE id=$v AND archived=0
          AND source='vscode' AND thread_source='user' AND originator IN ('Codex Desktop','codex_work_desktop')
-         AND model_provider='openai' AND attached_thread_parent_id IS NULL", thread);
+         AND model_provider=$provider AND attached_thread_parent_id IS NULL", thread);
+        cmd.Parameters.AddWithValue("$provider", Provider);
         return cmd.ExecuteScalar() as string;
     }
     public Goal? GetGoal(string thread)
@@ -80,6 +81,22 @@ record Profile(int Id, string Home)
         using var db = Open("queue_1");
         using var cmd = Query(db, "SELECT 1 FROM queued_items WHERE thread_id=$v LIMIT 1", thread);
         return cmd.ExecuteScalar() != null;
+    }
+    public bool SameWorkspace(string thread, string? cwd)
+    {
+        if (string.IsNullOrEmpty(cwd))
+            return false;
+        using var db = Open("state_5");
+        using var cmd = Query(db, "SELECT cwd FROM threads WHERE id=$v AND archived=0", thread);
+        static string Normalize(string path)
+        {
+            path = path.Replace('/', '\\');
+            if (path.StartsWith(@"\\?\"))
+                path = path[4..];
+            return Path.TrimEndingDirectorySeparator(path);
+        }
+        return cmd.ExecuteScalar() is string expected &&
+            string.Equals(Normalize(expected), Normalize(cwd), StringComparison.OrdinalIgnoreCase);
     }
     public bool Advanced(Failure f)
     {
@@ -131,7 +148,7 @@ record Quota(string Owner, bool Allowed, long Next, string Summary)
         return new(j["accountId"]!.ToString(), ok, next > 0 ? next : now + 600, string.Join("   /   ", parts));
     }
 }
-static class Codex
+static partial class Codex
 {
     public static string Binary()
     {
@@ -232,7 +249,7 @@ static class Codex
                     clientInfo = new
                     {
                         name = "multicodex_resume",
-                        version = "1.1.0"
+                        version = "1.2.0"
                     }
                 }
             });
@@ -258,11 +275,16 @@ static class Codex
         }
         finally { Stop(proc); }
     }
-    public static async Task<bool> Queue(Profile p, Failure f)
+    static string Continuation(Failure f)
     {
         var text = "Продолжи прерванную из-за лимита задачу с места остановки. Сначала проверь текущее состояние, не повторяй уже выполненные действия и соблюдай все предыдущие ограничения. Если задача уже завершена, ничего не меняй. [MCR-" + f.Turn[..8] + "]";
         if (f.IsGoal)
             text = "Продолжи текущую цель /goal после сброса лимита. Сверь состояние, не повторяй выполненное и соблюдай исходные ограничения. Если цель уже выполнена или остановлена, ничего не меняй. [MCR-" + f.Turn[..8] + "]";
+        return text;
+    }
+    public static async Task<bool> Queue(Profile p, Failure f)
+    {
+        var text = Continuation(f);
         using var proc = Start(p, "queue", "--thread", f.Thread, "--message", text);
         using var timer = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         try

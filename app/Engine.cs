@@ -4,6 +4,10 @@ class Options
 {
     // Keep a stopped goal tied to the original failure even if someone clears the goal while waiting.
     public Dictionary<string, string> GoalStops { get; set; } = [];
+    public long? BackgroundSince
+    {
+        get; set;
+    }
     public long? GoalsSince
     {
         get; set;
@@ -18,7 +22,7 @@ class Options
     public List<Notice> History { get; set; } = [];
 }
 record View(int Id, string Status, string Quota, int Pending, string Checked);
-class Engine
+partial class Engine
 {
     public static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     public static string Stamp(long epoch) => DateTimeOffset.FromUnixTimeSeconds(epoch).ToLocalTime().ToString("dd.MM HH:mm");
@@ -148,6 +152,11 @@ class Engine
         List<Failure> items;
         lock (Sync)
         {
+            if (Running(id) is string running)
+            {
+                Show("В фоне · " + running[..8]);
+                return;
+            }
             if (Off(id))
             {
                 Show("Пауза");
@@ -206,7 +215,7 @@ class Engine
             Show("Лимит · ожидание", count);
             return;
         }
-        if (!verify && count > 0 && !items.Any(f => !p.Queued(f.Thread) && p.Loaded(f.Thread)))
+        if (!verify && count > 0 && !items.Any(f => !p.Queued(f.Thread) && (MayStart(p, f) || p.Loaded(f.Thread))))
         {
             retry[home] = Now + 120;
             Show(p.Queued(items[0].Thread) ? "В очереди есть сообщение" : "Откройте чат " + items[0].Thread[..8], count);
@@ -279,7 +288,8 @@ class Engine
                 status = "В очереди есть сообщение";
                 continue;
             }
-            if (!p.Loaded(f.Thread))
+            bool background = !p.Loaded(f.Thread);
+            if (background && !MayStart(p, f))
             {
                 status = "Откройте чат " + f.Thread[..8];
                 continue;
@@ -310,6 +320,16 @@ class Engine
                     {
                         keep--;
                         continue;
+                    }
+                    if (background)
+                    {
+                        if (!MayStart(p, f))
+                            return;
+                        Data.Handled[key] = Now;
+                        Record(id, "Запуск в фоне · " + f.Thread[..8]);
+                        Launch(p, f);
+                        Show("В фоне · " + f.Thread[..8], keep - 1);
+                        return;
                     }
                     Data.Handled[key] = Now;
                     // Commit before dispatch. Never replay after an uncertain CLI exit or process crash.

@@ -66,7 +66,7 @@ class Dashboard : Form
         verify = check;
         engine = e;
         open = ev;
-        Text = "MultiCodex Resume 1.1.0";
+        Text = "MultiCodex Resume 1.2.0";
         Icon = MakeIcon();
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96, 96);
@@ -74,10 +74,10 @@ class Dashboard : Form
         Font = new Font("Segoe UI", 10);
         BackColor = Color.FromArgb(244, 247, 249);
         ForeColor = ink;
-        ClientSize = new(880, 672);
-        MinimumSize = new(826, 620);
-        var root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(24, 17, 24, 14), ColumnCount = 1, RowCount = 8 };
-        foreach (int n in new[] { 38, 34, -68, 50, 32, -32, 36, 38 })
+        ClientSize = new(880, 708);
+        MinimumSize = new(826, 650);
+        var root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(24, 17, 24, 14), ColumnCount = 1, RowCount = 9 };
+        foreach (int n in new[] { 38, 34, -68, 50, 32, -32, 36, 36, 38 })
             root.RowStyles.Add(new RowStyle(n < 0 ? SizeType.Percent : SizeType.Absolute, Math.Abs(n)));
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         Controls.Add(root);
@@ -147,6 +147,12 @@ class Dashboard : Form
         Add(cancel, "Отменить ожидания", 192, () =>
         {
             var id = Selected;
+            if (id > 0 && engine.Running(id) != null)
+            {
+                if (MessageBox.Show($"Прервать фоновую работу в профиле № {id}?", "MultiCodex Resume", MessageBoxButtons.YesNo) == DialogResult.Yes)
+                    engine.StopJob(id);
+                return;
+            }
             if (id > 0 && MessageBox.Show($"Отменить все ожидающие продолжения профиля № {id}?", "MultiCodex Resume", MessageBoxButtons.YesNo) == DialogResult.Yes)
             {
                 engine.Skip(id);
@@ -189,6 +195,28 @@ class Dashboard : Form
             }
             catch { MessageBox.Show("Не удалось сохранить настройку /goal. Проверьте папку данных."); }
         };
+        var background = new CheckBox
+        {
+            Name = "ResumeUnloaded",
+            Text = "Продолжать в фоне, даже если чат закрыт",
+            AutoSize = true,
+            Checked = engine.Data.BackgroundSince.HasValue,
+            Margin = new Padding(3, 8, 10, 0)
+        };
+        var backgroundLine = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
+        backgroundLine.Controls.Add(background);
+        backgroundLine.Controls.Add(new Label { Text = "Для новых остановок · Codex можно закрыть", AutoSize = true, ForeColor = muted, Margin = new Padding(10, 9, 0, 0) });
+        root.Controls.Add(backgroundLine, 0, 7);
+        background.CheckedChanged += (_, _) =>
+        {
+            try
+            {
+                engine.SetBackground(background.Checked);
+                wake.Set();
+                UpdateScreen();
+            }
+            catch { MessageBox.Show("Не удалось сохранить настройку фонового режима."); }
+        };
         var bottom = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Padding = new(0, 6, 0, 0) };
         startup.Text = "Запускать при входе в Windows";
         startup.AutoSize = true;
@@ -204,7 +232,7 @@ class Dashboard : Form
         };
         bottom.Controls.Add(startup);
         bottom.Controls.Add(new Label { Text = "Закрытие окна сворачивает программу в трей.", AutoSize = true, Margin = new(34, 4, 0, 0), ForeColor = muted });
-        root.Controls.Add(bottom, 0, 7);
+        root.Controls.Add(bottom, 0, 8);
         tray.Icon = Icon;
         tray.Text = Text;
         tray.Visible = true;
@@ -233,7 +261,9 @@ class Dashboard : Form
             pauseItem.Text = pause.Text;
             disable.Enabled = id > 0 && !engine.Data.Paused;
             disable.Text = engine.Data.Disabled.Contains(id) ? "Включить профиль" : "Пауза профиля";
-            cancel.Enabled = id > 0 && engine.Views.GetValueOrDefault(id)?.Pending > 0;
+            bool running = id > 0 && engine.Running(id) != null;
+            cancel.Text = running ? "Остановить фон" : "Отменить ожидания";
+            cancel.Enabled = running || (id > 0 && engine.Views.GetValueOrDefault(id)?.Pending > 0);
         }
     }
     void Toggle(int id)
@@ -254,11 +284,16 @@ class Dashboard : Form
         if (ending)
             return;
         ending = true;
-        engine.Exit = true;
+        var activeJobs = engine.StopAll();
         wake.Set();
         timer.Stop();
         tray.Visible = false;
         tray.Dispose();
+        try
+        {
+            Task.WaitAll(activeJobs, TimeSpan.FromSeconds(4));
+        }
+        catch (AggregateException) { }
         Application.ExitThread();
     }
     void UpdateScreen()
@@ -277,7 +312,7 @@ class Dashboard : Form
                     grid.Rows.Add();
                 var row = grid.Rows[i];
                 row.Tag = v.Id;
-                string[] values = ["№ " + v.Id, engine.Off(v.Id) ? "Пауза" : v.Status, v.Pending.ToString(), v.Quota, v.Checked];
+                string[] values = ["№ " + v.Id, engine.Running(v.Id) is string current ? "В фоне · " + current[..8] : engine.Off(v.Id) ? "Пауза" : v.Status, v.Pending.ToString(), v.Quota, v.Checked];
                 for (int k = 0; k < values.Length; k++)
                     if (!Equals(row.Cells[k].Value, values[k]))
                         row.Cells[k].Value = values[k];
@@ -333,6 +368,7 @@ class Dashboard : Form
                     {
                         lastCheck,
                         version = Application.ProductVersion,
+                        backgroundEnabled = engine.Data.BackgroundSince.HasValue,
                         goalsEnabled = engine.Data.GoalsSince.HasValue,
                         pause = engine.Data.Paused,
                         profiles = engine.Views.Values.ToArray()

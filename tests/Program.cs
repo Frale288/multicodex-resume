@@ -17,7 +17,7 @@ if (args is ["--profiles"])
     }
     return;
 }
-if (args is not ["--trial" or "--goal", _, _])
+if (args is not ["--trial" or "--goal" or "--cold" or "--cold-goal" or "--cold-stop", _, _])
     throw new ArgumentException("Use testflow.py for an isolated test or --profiles for a read-only profile check.");
 var home = Path.GetFullPath(args[1]);
 var tid = Guid.Parse(args[2]).ToString();
@@ -26,7 +26,7 @@ if (!string.Equals(Environment.GetEnvironmentVariable("CODEX_HOME"), home, Strin
    || !Guid.TryParseExact(Directory.GetParent(home)?.Name, "N", out _)
    || !File.ReadAllText(Path.Combine(home, "config.toml")).Contains("http://127.0.0.1:"))
     throw new InvalidDataException("Expected the disposable local test profile.");
-var p = new Profile(98, home);
+var p = new Profile(98, home, "localtest");
 void Sql(string file, string sql)
 {
     using var c = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = Path.Combine(home, file + ".sqlite"), Pooling = false }.ToString());
@@ -35,7 +35,8 @@ void Sql(string file, string sql)
     cmd.CommandText = sql;
     cmd.ExecuteNonQuery();
 }
-Check(p.Loaded(tid), "real Codex writer holds test thread");
+bool cold = args[0].StartsWith("--cold");
+Check(p.Loaded(tid) != cold, "verify real writer state");
 Check(!p.Loaded(Guid.NewGuid().ToString()), "unloaded chat");
 var blocked = Quota.Parse(JsonNode.Parse("""{"accountId":"tester","ordinaryUsageAllowed":false,"rateLimits":{"limitId":"codex","primary":{"usedPercent":100,"resetsAt":2000},"secondary":{"usedPercent":100,"resetsAt":4000}}}""")!, 1000);
 Check(!blocked.Allowed && blocked.Next == 4045, "wait until both quotas reset");
@@ -47,7 +48,59 @@ long deadline = quota.Next;
 int attempts = 0;
 Engine Make() => new Engine(dir, _ => Task.FromResult(quota), (pr, f) => { attempts++; return Codex.Queue(pr, f); });
 var e = Make();
-Sql("state_5", $"UPDATE threads SET originator='Codex Desktop',thread_source='user',model_provider='openai',creator_account_id='tester' WHERE id='{tid}'");
+Sql("state_5", $"UPDATE threads SET originator='Codex Desktop',thread_source='user',creator_account_id='tester' WHERE id='{tid}'");
+if (cold)
+{
+    bool withGoal = args[0] == "--cold-goal";
+    bool cancel = args[0] == "--cold-stop";
+    var failure = p.Failures(0).Single();
+    Check(failure.IsGoal == withGoal, "quota failure classified");
+    var epochBefore = failure.At - 1;
+    Engine Fresh() => new Engine(dir, _ => Task.FromResult(quota), (_, _) => throw new Exception("unexpected queue call")) { MinimumAge = 0 };
+    var worker = Fresh();
+    worker.Data.Since = epochBefore;
+    Check(worker.Data.BackgroundSince == null, "upgrade defaults off");
+    worker.SetBackground(true);
+    worker = Fresh();
+    Check(worker.Data.BackgroundSince > failure.At, "background setting survives restart");
+    quota = allowed;
+    await worker.Poll(p, true);
+    Check(worker.Running(p.Id) == null && worker.Data.Handled.Count == 0, "existing stop stays in old mode");
+    worker.Data.BackgroundSince = epochBefore;
+    if (withGoal)
+    {
+        await worker.Poll(p, true);
+        Check(worker.Running(p.Id) == null && worker.Data.Handled.Count == 0, "background respects separate goal opt-in");
+        worker.Data.GoalsSince = epochBefore;
+    }
+    quota = blocked with
+    {
+        Next = Engine.Now + 3
+    };
+    await worker.Poll(p, true);
+    Check(worker.Views[p.Id].Pending == 1 && worker.Running(p.Id) == null, "no background job before quota");
+    quota = allowed;
+    await Task.Delay(3500);
+    await worker.Poll(p);
+    Check(worker.Running(p.Id) == tid, "job bound to original thread");
+    await worker.Poll(p);
+    Check(worker.Data.Handled.Count == 1, "no duplicate job");
+    var end = Engine.Now + 40;
+    if (cancel)
+    {
+        while (!File.Exists(Path.Combine(home, ".received")) && Engine.Now < end)
+            await Task.Delay(100);
+        Check(File.Exists(Path.Combine(home, ".received")), "turn actually started before stop");
+        worker.StopJob(p.Id);
+    }
+    while (worker.Running(p.Id) != null && Engine.Now < end)
+        await Task.Delay(100);
+    var text = worker.Data.History.First().Text;
+    Console.WriteLine(text);
+    Check(text.Contains(cancel ? "остановлено" : withGoal ? "снова достигнут лимит" : "ход завершён"), "background outcome");
+    Check(!p.Loaded(tid) && Fresh().Data.Handled.Count == 1, "writer released and attempt persisted");
+    return;
+}
 if (args[0] == "--goal")
 {
     var goal = p.GetGoal(tid)!;
