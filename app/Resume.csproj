@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <AssemblyName>MultiCodexResume</AssemblyName>
+    <Version>1.0.0</Version>
+    <Product>MultiCodex Resume</Product>
+    <Description>Автопродолжение чатов Codex Desktop для multi-codex-app</Description>
+    <Authors>Frale288</Authors>
+    <RepositoryUrl>https://github.com/Frale288/multicodex-resume</RepositoryUrl>
+    <DebugType>none</DebugType>
+    <PathMap>$(MSBuildProjectDirectory)=/src/app</PathMap>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.16" />
+  </ItemGroup>
+</Project>
